@@ -1,7 +1,9 @@
 
+from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 import re
-from collections import defaultdict
+import threading
 
 import chromadb
 
@@ -9,6 +11,30 @@ import chromadb
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHROMA_DIR = PROJECT_ROOT / "data" / "chroma_db"
 COLLECTION_NAME = "pakknowledge_documents"
+_COLLECTION_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _load_chroma_collection():
+    """Initialize and cache the persistent ChromaDB collection."""
+    if not CHROMA_DIR.exists():
+        raise FileNotFoundError(
+            f"ChromaDB directory not found: {CHROMA_DIR}"
+        )
+
+    client = chromadb.PersistentClient(
+        path=str(CHROMA_DIR)
+    )
+
+    return client.get_collection(
+        name=COLLECTION_NAME,
+    )
+
+
+def get_chroma_collection():
+    """Return the cached ChromaDB collection in a thread-safe manner."""
+    with _COLLECTION_LOCK:
+        return _load_chroma_collection()
 
 
 def normalize_text(text: str) -> str:
@@ -21,10 +47,10 @@ def normalize_text(text: str) -> str:
 
 def is_low_value_page(text: str) -> bool:
     """
-    Identify obvious navigation-only or very short passages.
+    Identify obvious navigation-only, cover, contact-only, or boilerplate passages.
 
-    This is intentionally conservative. Ordinary introductory
-    paragraphs are not automatically removed.
+    This is intentionally conservative so factual passages that happen to
+    include a URL, address, or phone number are preserved.
     """
     normalized = normalize_text(text)
 
@@ -34,7 +60,45 @@ def is_low_value_page(text: str) -> bool:
     words = normalized.split()
 
     # Avoid indexing/searching extremely short fragments.
-    if len(words) < 8:
+    if len(words) < 15:
+        return True
+
+    lower_text = text.lower()
+
+    # Filter short cover/title/map-label fragments (e.g. "Map of Punjab", book covers).
+    if len(words) < 30:
+        has_contact_token = bool(
+            re.search(r"(?:www\.|https?://|@|\+?\d[\d\s()-]{6,})", lower_text)
+        )
+        is_map_or_cover = (
+            normalized.startswith("map of ")
+            or "an initiative of the government" in normalized
+            or "as modified upto" in normalized
+        )
+        # Check if text is mostly uppercase/title-case with no sentence punctuation.
+        has_sentence_period = "." in re.sub(r"www\.[^\s]+", "", lower_text)
+        if has_contact_token or is_map_or_cover or not has_sentence_period:
+            return True
+
+    # Filter contact-only blocks (addresses, phone numbers, URLs with minimal prose).
+    contact_hits = len(
+        re.findall(
+            r"(?:www\.[^\s]+|https?://[^\s]+|\S+@\S+|\(?\+?\d{2,4}\)?[\s.-]?\d{2,4}[\s.-]?\d{4,})",
+            lower_text,
+        )
+    )
+    if contact_hits >= 2 and len(words) < 45:
+        return True
+
+    # Filter impressum / photo-credit / publication-disclaimer boilerplate.
+    if (
+        ("impressum" in normalized and "photo credits" in normalized)
+        or (
+            "this guide contains information from sources" in normalized
+            and "it is not guaranteed" in normalized
+            and len(words) < 200
+        )
+    ):
         return True
 
     markers = [
@@ -44,6 +108,7 @@ def is_low_value_page(text: str) -> bool:
         "acknowledgements",
         "acknowledgments",
         "all rights reserved",
+        "all copyrights are reserved",
         "copyright",
         "bibliography",
         "references",
@@ -149,14 +214,7 @@ def search_documents(
             "max_per_page must be at least 1."
         )
 
-    client = chromadb.PersistentClient(
-        path=str(CHROMA_DIR)
-    )
-
-    collection = client.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
-    )
+    collection = get_chroma_collection()
 
     total = collection.count()
 

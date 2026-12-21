@@ -1,5 +1,4 @@
 import logging
-from pathlib import Path
 
 import streamlit as st
 
@@ -160,13 +159,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Lazy import core Graph logic after initial page layout setup
-from graph import ask_question
-
-PROJECT_ROOT = Path(__file__).resolve().parent
-CHROMA_DIR = PROJECT_ROOT / "data" / "chroma_db"
-COLLECTION_NAME = "pakknowledge_documents"
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("pakknowledge")
 
@@ -177,35 +169,6 @@ logger = logging.getLogger("pakknowledge")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-
-
-# ---------------------------------------------------------
-# KNOWLEDGE BASE STATUS (CACHED RESOURCE FOR SPEED)
-# ---------------------------------------------------------
-
-@st.cache_resource(show_spinner=False)
-def get_chroma_client(chroma_path: str):
-    """Lazy-load and cache ChromaDB PersistentClient across sessions."""
-    import chromadb
-    return chromadb.PersistentClient(path=chroma_path)
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def get_knowledge_base_status() -> tuple[bool, int, str | None]:
-    """Return ChromaDB connection status, indexed chunk count, and error."""
-    try:
-        if not CHROMA_DIR.exists():
-            return False, 0, "The ChromaDB directory does not exist."
-
-        client = get_chroma_client(str(CHROMA_DIR))
-        collection = client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            metadata={"hnsw:space": "cosine"},
-        )
-        return True, collection.count(), None
-    except Exception as exc:
-        logger.exception("Could not read ChromaDB status")
-        return False, 0, str(exc)
 
 
 # ---------------------------------------------------------
@@ -287,28 +250,16 @@ with st.sidebar:
         '<div class="pk-section-label">Knowledge Base</div>',
         unsafe_allow_html=True,
     )
-
-    is_connected, chunk_count, knowledge_error = get_knowledge_base_status()
-
-    if is_connected:
-        st.markdown(
-            """
-            <div class="pk-status">
-                <span class="pk-status-label">Database status</span>
-                <span class="pk-status-value">● Connected</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f'<p class="pk-chunk-count">📄 {chunk_count:,} indexed chunks</p>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.error("Knowledge base unavailable")
-        if knowledge_error:
-            with st.expander("Connection details"):
-                st.caption(knowledge_error)
+    st.markdown(
+        """
+        <div class="pk-status">
+            <span class="pk-status-label">Status:</span>
+            <span class="pk-status-value">Configured</span>
+        </div>
+        <p class="pk-chunk-count">Pre-indexed knowledge sources</p>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.divider()
 
@@ -388,6 +339,8 @@ if user_question:
     with st.chat_message("assistant", avatar="🇵🇰"):
         with st.spinner("Searching knowledge sources and verifying evidence..."):
             try:
+                from graph import ask_question
+
                 result = ask_question(user_question)
 
                 answer = result.get(
